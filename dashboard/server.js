@@ -49,6 +49,10 @@ const LIFETIME_UNTIL = Date.UTC(2100, 0, 1);
 const DEVICE_LIMIT = Math.max(1, Number(process.env.DEVICE_LIMIT || 3));
 // Accounts that always have Pro (the owner, testers), by email, comma-separated.
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+// The owner's Admin page lives only on this host (e.g. admin.verbo.example.com). Users on the main address never see it,
+// and the admin host serves nothing but the Admin page. Unset: the Admin tab shows on the main dashboard for ADMIN_EMAILS.
+const ADMIN_HOST = (process.env.ADMIN_HOST || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+const ADMIN_ORIGIN = ADMIN_HOST ? (process.env.INSECURE_COOKIES === '1' ? 'http://' : 'https://') + ADMIN_HOST : '';
 // Everything a paid plan unlocks, as the phone and the dashboard show it.
 const PRO_FEATURES = ['assistant', 'apps', 'autoActions', 'incoming', 'google'];
 
@@ -76,6 +80,7 @@ for (const sql of [
   'ALTER TABLE pair_codes ADD COLUMN challenge TEXT', // app sign-in: only the phone that started it can use the code
   'ALTER TABLE users ADD COLUMN pro_until INTEGER NOT NULL DEFAULT 0', // Verbo Pro until this time (ms); 0 = free
   'ALTER TABLE users ADD COLUMN pro_plan TEXT', // month | lifetime | gift
+  'ALTER TABLE sessions ADD COLUMN admin INTEGER NOT NULL DEFAULT 0', // 1 = signed in on the admin address; only valid there
   'ALTER TABLE devices ADD COLUMN device_key TEXT', // a hash of the phone's own id: signing in again on it replaces its old entry
 ]) { try { db.exec(sql); } catch { /* already there */ } }
 db.exec(`
@@ -218,8 +223,17 @@ function paid(paymentId, linkId) {
 
 const isAdminEmail = (email) => ADMIN_EMAILS.includes(String(email || '').toLowerCase());
 
-/** The signed-in account, if its email is in ADMIN_EMAILS. Anyone else gets a plain "Not found". */
+const hostOf = (req) => String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
+/** This request came in on the admin address. */
+const onAdminHost = (req) => !!ADMIN_HOST && hostOf(req) === ADMIN_HOST;
+/** The Admin page may be used on this address: only the admin host when one is set, otherwise anywhere. */
+const adminHere = (req) => !ADMIN_HOST || onAdminHost(req);
+// All the admin host answers. Everything else there is "Not found", so it can't be used as a second dashboard.
+const ADMIN_HOST_ROUTES = new Set(['GET /api/me', 'POST /api/login', 'POST /api/logout', 'GET /api/auth/google', 'GET /api/google/callback']);
+
+/** The signed-in account, if its email is in ADMIN_EMAILS and this is the admin address. Anyone else gets a plain "Not found". */
 function requireAdmin(req) {
+  if (!adminHere(req)) throw new Bad(404, 'Not found');
   const userId = requireUser(req);
   const u = db.prepare('SELECT email FROM users WHERE id = ?').get(userId);
   if (!u || !isAdminEmail(u.email)) throw new Bad(404, 'Not found');
@@ -618,9 +632,9 @@ const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 const cookie = (value, maxAgeSec) =>
   `verbo_session=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${INSECURE_COOKIES ? '' : '; Secure'}`;
 
-function startSession(res, userId) {
+function startSession(res, userId, admin = false) {
   const token = randomToken();
-  db.prepare('INSERT INTO sessions (token_hash, user_id, expires) VALUES (?, ?, ?)').run(sha(token), userId, now() + SESSION_MS);
+  db.prepare('INSERT INTO sessions (token_hash, user_id, expires, admin) VALUES (?, ?, ?, ?)').run(sha(token), userId, now() + SESSION_MS, admin ? 1 : 0);
   return { 'Set-Cookie': cookie(token, SESSION_MS / 1000) };
 }
 
@@ -628,9 +642,12 @@ function sessionToken(req) {
   return /(?:^|;\s*)verbo_session=([^;]+)/.exec(req.headers.cookie || '')?.[1];
 }
 
+/** With an admin address, a session works only where it was made: admin sessions there, dashboard sessions here. */
+const sessionHere = (req) => (ADMIN_HOST && onAdminHost(req) ? 1 : 0);
+
 function requireUser(req) {
   const token = sessionToken(req);
-  const row = token && db.prepare('SELECT user_id FROM sessions WHERE token_hash = ? AND expires > ?').get(sha(token), now());
+  const row = token && db.prepare('SELECT user_id FROM sessions WHERE token_hash = ? AND expires > ? AND admin = ?').get(sha(token), now(), sessionHere(req));
   if (!row) throw new Bad(401, 'Sign in first');
   return row.user_id;
 }
@@ -651,8 +668,9 @@ const newCode = () => Array.from(crypto.randomBytes(8), (b) => CODE_ALPHABET[b %
 const routes = {
   'GET /api/me': (req) => {
     const token = sessionToken(req);
-    const row = token && db.prepare('SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires > ?').get(sha(token), now());
-    return { body: { email: row?.email ?? null, name: row?.name || '', allowSignup: ALLOW_SIGNUP, googleLogin: GOOGLE_ON, plan: row ? planFor(row.id) : null, admin: !!row && isAdminEmail(row.email) } };
+    const row = token && db.prepare('SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires > ? AND s.admin = ?').get(sha(token), now(), sessionHere(req));
+    return { body: { email: row?.email ?? null, name: row?.name || '', allowSignup: ALLOW_SIGNUP && !onAdminHost(req), googleLogin: GOOGLE_ON, plan: row ? planFor(row.id) : null,
+      admin: !!row && isAdminEmail(row.email) && adminHere(req), adminHost: onAdminHost(req) } };
   },
 
   // --- Admin: only for ADMIN_EMAILS ---
@@ -744,7 +762,8 @@ const routes = {
     // Accounts made with Google have no password; they still take the slow check, against the dummy.
     const ok = typeof body.password === 'string' && checkPassword(body.password, user?.pw ? user.pw : DUMMY_HASH);
     if (!user || !user.pw || !ok) throw new Bad(401, 'Wrong email or password. If you signed up with Google, choose Continue with Google');
-    return { body: { email }, headers: startSession(res, user.id) };
+    if (onAdminHost(req) && !isAdminEmail(email)) throw new Bad(403, 'This account is not an admin');
+    return { body: { email }, headers: startSession(res, user.id, onAdminHost(req)) };
   },
 
   'POST /api/logout': (req) => {
@@ -893,13 +912,16 @@ const routes = {
     if (!GOOGLE_ON) throw new Bad(400, 'Google sign-in is not set up on this server');
     limit('auth:' + clientIp(req), 30, 15 * 60 * 1000);
     const params = new URL(req.url, 'http://x').searchParams;
-    const app = params.get('app') === '1';
+    const admin = onAdminHost(req);
+    const app = !admin && params.get('app') === '1';
     const challenge = params.get('challenge') || '';
     if (app && !/^[A-Za-z0-9_-]{43}$/.test(challenge)) throw new Bad(400, 'Start the sign-in from the Verbo app');
     const state = randomToken();
-    oauthStates.set(state, { mode: app ? 'app' : 'login', challenge, expires: now() + 10 * 60 * 1000 });
+    // On the admin address Google must send the browser back there, so the session cookie is set on that address.
+    const redirect = (admin ? ADMIN_ORIGIN : PUBLIC_URL) + '/api/google/callback';
+    oauthStates.set(state, { mode: admin ? 'admin' : app ? 'app' : 'login', challenge, redirect, expires: now() + 10 * 60 * 1000 });
     const query = new URLSearchParams({
-      client_id: GOOGLE_ID, redirect_uri: PUBLIC_URL + '/api/google/callback', response_type: 'code',
+      client_id: GOOGLE_ID, redirect_uri: redirect, response_type: 'code',
       scope: 'openid email profile', prompt: 'select_account', state,
     });
     return { status: 302, body: {}, headers: { Location: GOOGLE_AUTH_URL + '?' + query } };
@@ -984,7 +1006,7 @@ async function googleLogin(pending, params) {
   if (pending.expires < now() || !params.get('code')) return fail('Google did not send the sign-in back. Try again.');
   const res = await fetch(GOOGLE_TOKEN_URL, {
     method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ code: params.get('code'), client_id: GOOGLE_ID, client_secret: GOOGLE_SECRET, redirect_uri: PUBLIC_URL + '/api/google/callback', grant_type: 'authorization_code' }),
+    body: new URLSearchParams({ code: params.get('code'), client_id: GOOGLE_ID, client_secret: GOOGLE_SECRET, redirect_uri: pending.redirect || PUBLIC_URL + '/api/google/callback', grant_type: 'authorization_code' }),
   });
   const tokens = await res.json().catch(() => ({}));
   // The ID token came straight from Google's token endpoint over TLS, so its claims can be read without checking a signature.
@@ -992,6 +1014,7 @@ async function googleLogin(pending, params) {
   try { claims = JSON.parse(Buffer.from(String(tokens.id_token).split('.')[1], 'base64url').toString('utf8')); } catch { claims = {}; }
   const issuer = ['accounts.google.com', 'https://accounts.google.com'].includes(claims.iss);
   if (!res.ok || !issuer || claims.aud !== GOOGLE_ID || !claims.sub || !claims.email || claims.email_verified === false) return fail('Google did not confirm the account.');
+  if (pending.mode === 'admin' && !isAdminEmail(String(claims.email))) return fail('This Google account is not an admin.');
   let userId;
   try { userId = googleUser({ sub: String(claims.sub), email: String(claims.email).toLowerCase(), name: String(claims.name || '').slice(0, 80) }); } catch (e) {
     if (e instanceof Bad) return fail(e.message);
@@ -1005,7 +1028,7 @@ async function googleLogin(pending, params) {
     return { html: htmlPage('Back to Verbo', `<h2>Signed in</h2><p>Opening the Verbo app…</p><a href="${esc(open)}">Open Verbo</a>`, open) };
   }
   // The page moves on by itself, so the next request starts on this site and carries the new SameSite cookie.
-  return { html: htmlPage('Signed in', '<p>Signing you in…</p>', '/'), headers: startSession(null, userId) };
+  return { html: htmlPage('Signed in', '<p>Signing you in…</p>', '/'), headers: startSession(null, userId, pending.mode === 'admin') };
 }
 
 // ---------- Google: Meet, Calendar and Gmail on the owner's sign-in ----------
@@ -1292,8 +1315,10 @@ http.createServer(async (req, res) => {
     return serveStatic(pathname, res);
   }
   try {
-    const handler = routes[`${req.method} ${pathname}`];
+    const key = `${req.method} ${pathname}`;
+    const handler = routes[key];
     if (!handler) throw new Bad(404, 'Not found');
+    if (onAdminHost(req) && !ADMIN_HOST_ROUTES.has(key) && !pathname.startsWith('/api/admin/')) throw new Bad(404, 'Not found');
     const { status = 200, body, headers, html } = await handler(req, res);
     if (html) {
       res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY, ...headers });

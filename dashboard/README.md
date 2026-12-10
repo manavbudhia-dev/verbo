@@ -112,8 +112,22 @@ Payments go through [Razorpay](https://razorpay.com) payment links (UPI, cards, 
 
 To give Pro by hand (testers, a payment taken another way): `docker compose exec dashboard node grant.js EMAIL lifetime`
 (or `month`, `days 90`, `free`). Emails in `ADMIN_EMAILS` always have Pro.
-Those accounts also get an **Admin** tab on the dashboard: every account with its plan, revenue from Razorpay,
+Those accounts also get the **Admin** page: every account with its plan, revenue from Razorpay,
 signups, plans ending this week, and a Change plan button that does what `grant.js` does.
+
+### Admin page on its own address
+
+Set `ADMIN_DOMAIN=admin.your-domain.com` in `.env` and point that name's DNS at the server, then
+`docker compose up -d`. Caddy gets its certificate, and:
+
+- the Admin page is only on `https://admin.your-domain.com`; the main dashboard has no Admin tab for anyone,
+  and its `/api/admin/*` answers "Not found";
+- the admin address serves only the Admin page and sign-in. Only `ADMIN_EMAILS` accounts can sign in there,
+  and there is no sign-up;
+- it has its own sign-in (cookies are per address). For Continue with Google there, add
+  `https://admin.your-domain.com/api/google/callback` to the OAuth client's redirect URIs in Google Cloud.
+
+Without `ADMIN_DOMAIN`, the Admin tab shows on the main dashboard, only for `ADMIN_EMAILS` accounts.
 
 ## Run without Docker
 

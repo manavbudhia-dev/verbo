@@ -35,11 +35,19 @@ function authView() {
           mode === 'signup' ? 'I have an account' : 'Create an account')));
     formSide.replaceChildren(h('div', { class: 'card' },
       h('h2', { style: 'font-size:1.45rem' }, mode === 'signup' ? 'Create your account' : 'Welcome back'),
-      h('p', { class: 'muted', style: 'margin:6px 0 20px' }, 'One account for the web and the Verbo app on your phone.'),
+      h('p', { class: 'muted', style: 'margin:6px 0 20px' }, state.adminHost ? 'Admin accounts only.' : 'One account for the web and the Verbo app on your phone.'),
       state.googleLogin && [googleButton('Continue with Google'), h('div', { class: 'or' }, 'or use email')],
       form));
   };
   draw();
+  if (state.adminHost) {
+    return h('div', { class: 'auth' },
+      h('div', { class: 'pitch' },
+        h('div', { class: 'brand' }, h('span', { class: 'logo' }, 'V'), h('div', null, h('b', null, 'Verbo Admin'), h('small', null, 'Owner only'))),
+        h('h1', null, 'Admin'),
+        h('p', null, 'Users, plans and payments. Sign in with an admin account.')),
+      formSide);
+  }
   return h('div', { class: 'auth' },
     h('div', { class: 'pitch' },
       h('div', { class: 'brand' }, h('span', { class: 'logo' }, 'V'), h('div', null, h('b', null, 'Verbo'), h('small', null, 'AI agentic keyboard'))),
@@ -630,7 +638,27 @@ function accountMenu() {
 
 const TITLES = { skills: ['My skills', 'Skills are AI instructions your keyboard can run on any text you type.'], connections: ['Connections', 'Connect your apps so skills and agents can read, write and act for you.'] };
 
+/** The admin address: only the Admin page, no user dashboard. */
+function renderAdminHost() {
+  if (!state.email) return app.replaceChildren(authView());
+  const signOut = async () => {
+    await api('POST', '/api/logout').catch(() => {});
+    Object.assign(state, { email: null, admin: false });
+    render();
+  };
+  const body = state.admin ? adminTab()
+    : h('div', { class: 'card' }, h('h2', null, 'Not an admin account'), h('p', { class: 'muted', style: 'margin:6px 0 14px' }, state.email + ' cannot open this page.'),
+      h('button', { class: 'btn', onclick: signOut }, icon('log_out'), 'Sign out'));
+  app.replaceChildren(h('main', { style: 'max-width:1280px;margin:0 auto' },
+    h('div', { class: 'topbar' },
+      h('div', { class: 'brand', style: 'flex:1' }, h('span', { class: 'logo' }, 'V'), h('div', null, h('b', null, 'Verbo Admin'), h('small', null, state.email))),
+      themeButton(),
+      h('button', { class: 'btn small', onclick: signOut }, icon('log_out'), 'Sign out')),
+    body));
+}
+
 function render() {
+  if (state.adminHost) return renderAdminHost();
   if (!state.email || !state.config) return app.replaceChildren(authView());
   const current = visibleTabs().find((t) => t[0] === state.tab) || TABS[0];
   const title = TITLES[current[0]];
@@ -662,6 +690,13 @@ function stripHead(nodes) {
 }
 
 async function load() {
+  if (state.adminHost) {
+    const me = await api('GET', '/api/me');
+    Object.assign(state, { email: me.email, admin: !!me.admin });
+    render();
+    if (state.admin) { await loadAdmin().catch((e) => toast(e.message)); render(); }
+    return;
+  }
   let me;
   [state.config, state.devices, state.billing, me] = await Promise.all([api('GET', '/api/config'), api('GET', '/api/devices'), api('GET', '/api/billing').catch(() => null), api('GET', '/api/me').catch(() => null)]);
   state.admin = !!me?.admin;
@@ -689,8 +724,9 @@ async function load() {
       setTimeout(() => toast(google === 'connected' ? 'Google connected' : 'Google sign-in did not complete'), 300);
     }
     const me = await api('GET', '/api/me');
-    Object.assign(state, { allowSignup: me.allowSignup, googleLogin: me.googleLogin, email: me.email, name: me.name || '' });
-    if (me.email) { await load(); if (state.tab === 'admin') go('admin'); } else render();
+    Object.assign(state, { allowSignup: me.allowSignup, googleLogin: me.googleLogin, email: me.email, name: me.name || '', adminHost: !!me.adminHost });
+    if (state.adminHost) document.title = 'Verbo Admin';
+    if (me.email) { await load(); if (state.tab === 'admin' && state.admin && !state.adminHost) go('admin'); } else render();
   } catch (e) {
     app.replaceChildren(h('div', { class: 'formside', style: 'min-height:100vh' }, h('div', { class: 'card' }, 'Could not reach the server. ' + e.message)));
   }

@@ -19,6 +19,8 @@ services:
       PRO_MONTH_PAISE: ${PRO_MONTH_PAISE:-9900}
       DEVICE_LIMIT: ${DEVICE_LIMIT:-3}
       ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      # The Admin page's own address (see "Admin page" in README). Empty: the Admin tab is on the main dashboard.
+      ADMIN_HOST: ${ADMIN_DOMAIN:-}
     volumes:
       - verbo-data:/data
 
@@ -30,6 +32,7 @@ services:
       - "443:443"
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+      ADMIN_DOMAIN: ${ADMIN_DOMAIN:-}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
