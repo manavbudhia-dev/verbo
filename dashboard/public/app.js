@@ -52,6 +52,7 @@ const state = {
   filter: 'all', sort: 'used', view: 'grid', // My skills
   editing: null, selected: null, testText: '', testLogs: null, testing: false, // the agent editor
   keySel: -1, // the selected row on the Keys page
+  admin: false, adminView: { q: '', plan: 'all', page: 0, stats: null, users: null }, // the owner's Admin page
 };
 
 // ---------- saving ----------

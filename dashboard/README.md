@@ -112,6 +112,8 @@ Payments go through [Razorpay](https://razorpay.com) payment links (UPI, cards, 
 
 To give Pro by hand (testers, a payment taken another way): `docker compose exec dashboard node grant.js EMAIL lifetime`
 (or `month`, `days 90`, `free`). Emails in `ADMIN_EMAILS` always have Pro.
+Those accounts also get an **Admin** tab on the dashboard: every account with its plan, revenue from Razorpay,
+signups, plans ending this week, and a Change plan button that does what `grant.js` does.
 
 ## Run without Docker
 

@@ -184,7 +184,7 @@ function saveConfig(userId, config) {
 function planFor(userId) {
   const u = db.prepare('SELECT email, pro_until, pro_plan FROM users WHERE id = ?').get(userId);
   if (!u) return { pro: false, plan: 'free', until: 0, features: [], deviceLimit: DEVICE_LIMIT };
-  if (ADMIN_EMAILS.includes(String(u.email).toLowerCase())) return { pro: true, plan: 'lifetime', until: LIFETIME_UNTIL, features: PRO_FEATURES, deviceLimit: DEVICE_LIMIT };
+  if (isAdminEmail(u.email)) return { pro: true, plan: 'lifetime', until: LIFETIME_UNTIL, features: PRO_FEATURES, deviceLimit: DEVICE_LIMIT };
   const pro = u.pro_until > now();
   return { pro, plan: pro ? (u.pro_plan || 'month') : 'free', until: pro ? u.pro_until : 0, features: pro ? PRO_FEATURES : [], deviceLimit: DEVICE_LIMIT };
 }
@@ -212,6 +212,99 @@ function paid(paymentId, linkId) {
     .run(paymentId, link.user_id, link.plan, link.amount, now()).changes > 0;
   if (fresh) grantPro(link.user_id, link.plan, PLANS[link.plan]?.days);
   return true;
+}
+
+// ---------- admin (the owner's view of every account) ----------
+
+const isAdminEmail = (email) => ADMIN_EMAILS.includes(String(email || '').toLowerCase());
+
+/** The signed-in account, if its email is in ADMIN_EMAILS. Anyone else gets a plain "Not found". */
+function requireAdmin(req) {
+  const userId = requireUser(req);
+  const u = db.prepare('SELECT email FROM users WHERE id = ?').get(userId);
+  if (!u || !isAdminEmail(u.email)) throw new Bad(404, 'Not found');
+  return userId;
+}
+
+/** Which bucket an account is in: admin, lifetime, month, gift, expired or free. */
+function bucket(u, t) {
+  if (isAdminEmail(u.email)) return 'admin';
+  if (u.pro_until > t) return u.pro_plan === 'lifetime' ? 'lifetime' : u.pro_plan === 'gift' ? 'gift' : 'month';
+  return u.pro_until > 0 ? 'expired' : 'free';
+}
+
+const DAY = 86400000;
+
+function adminStats() {
+  const t = now();
+  const users = db.prepare('SELECT id, email, created, pro_until, pro_plan FROM users').all();
+  const plans = { admin: 0, lifetime: 0, month: 0, gift: 0, expired: 0, free: 0 };
+  for (const u of users) plans[bucket(u, t)]++;
+  const monthStart = new Date(t); monthStart.setUTCDate(1); monthStart.setUTCHours(0, 0, 0, 0);
+  const sum = (since) => db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS paise FROM payments WHERE created >= ?').get(since);
+  const day0 = Math.floor(t / DAY) * DAY - 29 * DAY;
+  const signups = Array.from({ length: 30 }, (_, i) => ({ day: new Date(day0 + i * DAY).toISOString().slice(0, 10), n: 0 }));
+  for (const u of users) { const i = Math.floor((u.created - day0) / DAY); if (i >= 0 && i < 30) signups[i].n++; }
+  const expiring = users.filter((u) => !isAdminEmail(u.email) && u.pro_plan !== 'lifetime' && u.pro_until > t && u.pro_until < t + 7 * DAY)
+    .sort((a, b) => a.pro_until - b.pro_until).map((u) => ({ id: u.id, email: u.email, until: u.pro_until, plan: u.pro_plan || 'month' }));
+  const phones = db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN last_seen >= ? THEN 1 ELSE 0 END) AS active FROM devices').get(t - 7 * DAY);
+  return {
+    users: users.length,
+    paid: plans.lifetime + plans.month,
+    plans,
+    newUsers: { week: users.filter((u) => u.created >= t - 7 * DAY).length, month: users.filter((u) => u.created >= t - 30 * DAY).length },
+    revenue: { total: sum(0), thisMonth: sum(monthStart.getTime()) },
+    phones: { total: phones.total || 0, active: phones.active || 0 },
+    signups,
+    expiring,
+  };
+}
+
+const ADMIN_PAGE = 50;
+
+function adminUsers(q) {
+  const t = now();
+  const search = (q.get('q') || '').trim().toLowerCase().slice(0, 100);
+  const want = q.get('plan') || 'all';
+  const rows = db.prepare(`
+    SELECT u.id, u.email, u.name, u.created, u.pro_until, u.pro_plan,
+      (SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id) AS phones,
+      (SELECT MAX(last_seen) FROM devices d WHERE d.user_id = u.id) AS lastSeen,
+      (SELECT COALESCE(SUM(amount), 0) FROM payments p WHERE p.user_id = u.id) AS paidPaise
+    FROM users u WHERE (? = '' OR instr(lower(u.email), ?) > 0 OR instr(lower(COALESCE(u.name, '')), ?) > 0)
+    ORDER BY u.created DESC`).all(search, search, search);
+  const list = rows.map((u) => ({ ...u, plan: bucket(u, t) }))
+    .filter((u) => want === 'all' || (want === 'paid' ? u.plan === 'lifetime' || u.plan === 'month' : u.plan === want));
+  const page = Math.max(0, Number(q.get('page')) || 0);
+  return {
+    total: list.length, page, pageSize: ADMIN_PAGE,
+    users: list.slice(page * ADMIN_PAGE, (page + 1) * ADMIN_PAGE).map((u) => ({
+      id: u.id, email: u.email, name: u.name || '', created: u.created, plan: u.plan, until: u.pro_until > t ? u.pro_until : 0,
+      phones: u.phones, lastSeen: u.lastSeen || 0, paid: u.paidPaise,
+    })),
+  };
+}
+
+/** The same changes as `node grant.js`: lifetime, month (+30 days), days N (gift) or free. */
+function adminGrant(body) {
+  const id = Number(body.userId);
+  const u = Number.isInteger(id) && db.prepare('SELECT id, email, pro_until, pro_plan FROM users WHERE id = ?').get(id);
+  if (!u) throw new Bad(404, 'No such account');
+  if (isAdminEmail(u.email)) throw new Bad(400, 'Admin accounts always have Pro');
+  const t = now();
+  const left = Math.max(t, u.pro_until);
+  let until; let plan;
+  if (body.plan === 'lifetime') { until = LIFETIME_UNTIL; plan = 'lifetime'; }
+  else if (body.plan === 'month') { until = left + 30 * DAY; plan = u.pro_plan === 'lifetime' && u.pro_until > t ? 'lifetime' : 'month'; }
+  else if (body.plan === 'days') {
+    const n = Number(body.days);
+    if (!Number.isInteger(n) || n < 1 || n > 3650) throw new Bad(400, 'Days must be a whole number from 1 to 3650');
+    until = left + n * DAY; plan = u.pro_plan === 'lifetime' && u.pro_until > t ? 'lifetime' : 'gift';
+  } else if (body.plan === 'free') { until = 0; plan = null; }
+  else throw new Bad(400, 'Unknown plan. Use lifetime, month, days or free');
+  if (plan === 'lifetime') until = LIFETIME_UNTIL;
+  db.prepare('UPDATE users SET pro_until = ?, pro_plan = ? WHERE id = ?').run(until, plan, u.id);
+  return planFor(u.id);
 }
 
 const hmac = (secret, text) => crypto.createHmac('sha256', secret).update(text).digest('hex');
@@ -559,8 +652,14 @@ const routes = {
   'GET /api/me': (req) => {
     const token = sessionToken(req);
     const row = token && db.prepare('SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires > ?').get(sha(token), now());
-    return { body: { email: row?.email ?? null, name: row?.name || '', allowSignup: ALLOW_SIGNUP, googleLogin: GOOGLE_ON, plan: row ? planFor(row.id) : null } };
+    return { body: { email: row?.email ?? null, name: row?.name || '', allowSignup: ALLOW_SIGNUP, googleLogin: GOOGLE_ON, plan: row ? planFor(row.id) : null, admin: !!row && isAdminEmail(row.email) } };
   },
+
+  // --- Admin: only for ADMIN_EMAILS ---
+
+  'GET /api/admin/stats': (req) => { requireAdmin(req); return { body: adminStats() }; },
+  'GET /api/admin/users': (req) => { requireAdmin(req); return { body: adminUsers(new URL(req.url, 'http://x').searchParams) }; },
+  'POST /api/admin/grant': async (req) => { requireAdmin(req); return { body: { plan: adminGrant(await readJson(req)) } }; },
 
   // --- Verbo Pro ---
 

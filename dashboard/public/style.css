@@ -318,3 +318,11 @@ dialog.wide { width: min(760px, calc(100vw - 32px)); }
   .keyrow { grid-template-columns: 34px minmax(0, 1fr) 16px minmax(0, 1.2fr); gap: 6px; }
   .bars .bar { grid-template-columns: 100px minmax(0, 1fr) 60px; }
 }
+
+/* Admin: the users table */
+.admintable { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.admintable th { text-align: left; font-weight: 600; color: var(--muted); padding: 8px 10px; border-bottom: 1px solid var(--line, rgba(255,255,255,.08)); white-space: nowrap; }
+.admintable td { padding: 10px; border-bottom: 1px solid var(--line, rgba(255,255,255,.06)); vertical-align: middle; white-space: nowrap; }
+.admintable tr:last-child td { border-bottom: 0; }
+.admingrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-top: 16px; }
+.admingrid > .card { margin-top: 0; }
