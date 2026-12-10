@@ -129,6 +129,24 @@ Set `ADMIN_DOMAIN=admin.your-domain.com` in `.env` and point that name's DNS at 
 
 Without `ADMIN_DOMAIN`, the Admin tab shows on the main dashboard, only for `ADMIN_EMAILS` accounts.
 
+## Auto-deploy
+
+The server can follow `main` by itself: every 2 minutes it checks GitHub, and when `main` has a new commit
+whose dashboard tests passed in GitHub Actions (the `server` check), it pulls it and rebuilds the dashboard.
+If the dashboard doesn't answer within a minute, it goes back to the previous commit. GitHub never needs
+a key to the server: the server pulls, so nothing secret is stored on GitHub.
+
+Install once, on the server, from the verbo checkout:
+
+    sudo bash dashboard/deploy/install.sh
+
+Then check `/etc/verbo-auto-deploy.env`: `DEPLOY_CMD` (default `docker compose up -d --build`, run in
+`dashboard/`) and `HEALTH_URL`. Watch it with `tail -f /var/log/verbo-auto-deploy.log` and
+`systemctl list-timers verbo-auto-deploy.timer`. Pause it with `sudo systemctl stop verbo-auto-deploy.timer`.
+
+Notes: commits that only change `app/` are pulled without a restart. A commit whose tests failed is skipped
+until `main` moves on. The checkout must have no local commits or edits (`.env` and `data/` are ignored by git).
+
 ## Run without Docker
 
 Needs Node 22.13 or newer.

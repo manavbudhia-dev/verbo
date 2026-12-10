@@ -1,0 +1,14 @@
+# Runs auto-deploy.sh once. Started every 2 minutes by verbo-auto-deploy.timer.
+# Install: see "Auto-deploy" in dashboard/README.md.
+[Unit]
+Description=Verbo dashboard auto-deploy (pull main, rebuild when tests passed)
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# The user that owns the checkout and can run docker (e.g. opc or ubuntu).
+User=REPLACE_USER
+EnvironmentFile=-/etc/verbo-auto-deploy.env
+ExecStart=/bin/bash REPLACE_REPO_DIR/dashboard/deploy/auto-deploy.sh
+TimeoutStartSec=15min
