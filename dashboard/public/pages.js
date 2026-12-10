@@ -31,8 +31,9 @@ function authView() {
       h('label', { class: 'field' }, mode === 'signup' ? 'Password (10 characters or more)' : 'Password', password),
       h('div', { class: 'actions', style: 'margin-top:18px' },
         h('button', { class: 'btn primary', type: 'submit' }, mode === 'signup' ? 'Create account' : 'Sign in with email'),
-        state.allowSignup && h('button', { class: 'btn ghost', type: 'button', onclick: () => { mode = mode === 'signup' ? 'login' : 'signup'; draw(); } },
-          mode === 'signup' ? 'I have an account' : 'Create an account')));
+        !state.adminHost && h('button', { class: 'btn ghost', type: 'button', onclick: () => { mode = mode === 'signup' ? 'login' : 'signup'; draw(); } },
+          // With sign-up closed, only emails given Pro by the admin can make an account.
+          mode === 'signup' ? 'I have an account' : state.allowSignup ? 'Create an account' : 'Invited? Create your account')));
     formSide.replaceChildren(h('div', { class: 'card' },
       h('h2', { style: 'font-size:1.45rem' }, mode === 'signup' ? 'Create your account' : 'Welcome back'),
       h('p', { class: 'muted', style: 'margin:6px 0 20px' }, state.adminHost ? 'Admin accounts only.' : 'One account for the web and the Verbo app on your phone.'),
@@ -474,7 +475,7 @@ function proTab() {
 
 // ---------- Admin (owner only) ----------
 
-const PLAN_NAMES = { admin: 'Admin', lifetime: 'Lifetime', month: 'Monthly', gift: 'Gift', expired: 'Expired', free: 'Free' };
+const PLAN_NAMES = { admin: 'Admin', lifetime: 'Lifetime', month: 'Monthly', gift: 'Gift (free Pro)', expired: 'Expired', free: 'Free' };
 const planPill = (plan) => h('span', { class: 'pill ' + (plan === 'lifetime' || plan === 'month' ? 'ok' : plan === 'free' || plan === 'expired' ? 'off' : '') }, PLAN_NAMES[plan] || plan);
 const shortDate = (ms) => (ms ? new Date(ms).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—');
 const ago = (ms) => {
@@ -486,8 +487,8 @@ const ago = (ms) => {
 async function loadAdmin() {
   const a = state.adminView;
   const q = new URLSearchParams({ q: a.q, plan: a.plan, page: String(a.page) });
-  const [stats, users] = await Promise.all([api('GET', '/api/admin/stats'), api('GET', '/api/admin/users?' + q)]);
-  Object.assign(a, { stats, users });
+  const [stats, users, grants] = await Promise.all([api('GET', '/api/admin/stats'), api('GET', '/api/admin/users?' + q), api('GET', '/api/admin/grants')]);
+  Object.assign(a, { stats, users, grants: grants.grants });
 }
 
 let adminSearchTimer;
@@ -526,6 +527,40 @@ function grantDialog(user) {
   });
 }
 
+const grantLabel = (g) => (g.plan === 'lifetime' ? 'Lifetime' : g.plan === 'month' ? '1 month' : g.days + ' days');
+
+/** Give Pro to any email: at once if the account exists, otherwise when they sign up. */
+function giveProCard() {
+  const a = state.adminView;
+  const email = h('input', { type: 'email', placeholder: 'user@example.com', 'aria-label': 'Email', style: 'flex:1;min-width:220px' });
+  const days = h('input', { type: 'number', min: 1, max: 3650, value: 30, 'aria-label': 'Days', style: 'width:90px;display:none' });
+  const plan = select('lifetime', [['lifetime', 'Lifetime (free forever)'], ['month', '1 month'], ['days', 'Number of days']],
+    (v) => { days.style.display = v === 'days' ? '' : 'none'; }, 'Plan');
+  plan.style.width = 'auto';
+  const give = async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api('POST', '/api/admin/give', { email: email.value, plan: plan.value, days: Number(days.value) });
+      toast(r.status === 'applied' ? `${r.email} has Pro now. Their phones get it on the next sync` : `${r.email} has no account yet. They get Pro when they sign up`);
+      email.value = '';
+      adminRefresh();
+    } catch (err) { toast(err.message); }
+  };
+  const cancel = async (g) => {
+    try { a.grants = (await api('POST', '/api/admin/grants/cancel', { email: g.email })).grants; toast('Cancelled for ' + g.email); render(); } catch (err) { toast(err.message); }
+  };
+  const pending = a.grants || [];
+  return h('div', { class: 'card', style: 'margin-top:16px' },
+    h('h2', null, 'Give Pro'),
+    h('p', { class: 'muted small', style: 'margin:4px 0 12px' }, 'Free Pro for anyone by email. If they already have an account it starts now; if not, it starts when they sign up with this email (password or Google), even while sign-up is closed.'),
+    h('form', { class: 'row', style: 'flex-wrap:wrap;gap:8px', onsubmit: give }, email, plan, days, h('button', { class: 'btn primary', type: 'submit' }, 'Give Pro')),
+    pending.length > 0 && h('div', { style: 'margin-top:16px' },
+      h('div', { class: 'muted small', style: 'margin-bottom:6px' }, `Waiting for sign-up (${pending.length})`),
+      pending.map((g) => h('div', { class: 'setting' },
+        h('div', { class: 'what' }, h('div', null, g.email), h('p', { class: 'muted small' }, grantLabel(g) + ' · added ' + shortDate(g.created))),
+        h('button', { class: 'btn small ghost', onclick: () => cancel(g) }, 'Cancel')))));
+}
+
 function adminTab() {
   const a = state.adminView;
   const s = a.stats;
@@ -541,10 +576,11 @@ function adminTab() {
   const go2 = (page) => { a.page = page; adminRefresh(); };
   return [
     head,
-    h('div', { class: 'tiles' },
+    giveProCard(),
+    h('div', { class: 'tiles', style: 'margin-top:16px' },
       tile('Total users', String(s.users), `+${s.newUsers.week} this week · +${s.newUsers.month} in 30 days`),
-      tile('Paid users', String(s.paid), `${paidPct}% of users · ${s.plans.lifetime} lifetime · ${s.plans.month} monthly`),
-      tile('Free users', String(s.plans.free + s.plans.expired), `${s.plans.expired} with an expired plan`),
+      tile('Paid users', String(s.paid), `${paidPct}% of users · ${s.plans.lifetime} lifetime · ${s.plans.month} monthly · ${s.plans.gift} on free Pro`),
+      tile('Free users', String(s.plans.free + s.plans.expired), `${s.plans.expired} with an expired plan` + (s.pendingGrants ? ` · ${s.pendingGrants} Pro waiting for sign-up` : '')),
       tile('Revenue this month', rupees(s.revenue.thisMonth.paise), `${s.revenue.thisMonth.n} payments`),
       tile('Revenue all time', rupees(s.revenue.total.paise), `${s.revenue.total.n} payments`),
       tile('Phones', String(s.phones.total), `${s.phones.active} synced in the last 7 days`)),

@@ -70,15 +70,23 @@ function request(method, url, body, headers = {}) {
     check('admin accounts are left alone', (await grant(all.users.find((u) => u.plan === 'admin').id, 'free')).status === 400);
 
     s = (await request('GET', '/api/admin/stats', null, O)).body;
-    check('stats follow: 2 paid, 1 gift, 0 free', s.paid === 2 && s.plans.lifetime === 1 && s.plans.month === 1 && s.plans.gift === 1 && s.plans.free === 0);
+    check('Pro given here without a payment counts as gift, not paid', s.paid === 0 && s.plans.gift === 3 && s.plans.free === 0);
     check('the gift ends this week', s.expiring.length === 1 && s.expiring[0].email === 'carol@example.com');
 
-    check('filter paid', (await list('?plan=paid')).body.total === 2);
+    // Alice pays (as the Razorpay webhook would record it): now she counts as a paid lifetime user.
+    const { DatabaseSync } = require('node:sqlite');
+    const raw = new DatabaseSync(path.join(dir, 'verbo.db'));
+    raw.prepare("INSERT INTO payments (payment_id, user_id, plan, amount, created) VALUES ('pay_test', ?, 'lifetime', 99900, ?)").run(alice.id, Date.now());
+    raw.close();
+    s = (await request('GET', '/api/admin/stats', null, O)).body;
+    check('a paying user counts as paid', s.paid === 1 && s.plans.lifetime === 1 && s.plans.gift === 2 && s.revenue.total.paise === 99900);
+    check('filter paid', (await list('?plan=paid')).body.total === 1);
+    check('filter gift', (await list('?plan=gift')).body.total === 2);
     check('search by email', (await list('?q=BOB')).body.users.map((u) => u.email).join() === 'bob@example.com');
 
     await grant(bob.id, 'free');
     s = (await request('GET', '/api/admin/stats', null, O)).body;
-    check('moving back to free takes them off the paid count', s.plans.free === 1 && s.paid === 1);
+    check('moving back to free takes them off the Pro counts', s.plans.free === 1 && s.plans.gift === 1 && s.paid === 1);
   } catch (e) {
     console.error(e);
     results.push(false);

@@ -85,6 +85,7 @@ for (const sql of [
 ]) { try { db.exec(sql); } catch { /* already there */ } }
 db.exec(`
   CREATE TABLE IF NOT EXISTS payment_links (link_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, plan TEXT NOT NULL, amount INTEGER NOT NULL, created INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS grants (email TEXT PRIMARY KEY, plan TEXT NOT NULL, days INTEGER, created INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS payments (payment_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, plan TEXT NOT NULL, amount INTEGER NOT NULL, created INTEGER NOT NULL);
 `);
 
@@ -240,10 +241,14 @@ function requireAdmin(req) {
   return userId;
 }
 
-/** Which bucket an account is in: admin, lifetime, month, gift, expired or free. */
+/** Which bucket an account is in: admin, lifetime, month, gift, expired or free.
+ *  Lifetime and monthly count only with a payment; Pro given from the Admin page without one is a gift. */
 function bucket(u, t) {
   if (isAdminEmail(u.email)) return 'admin';
-  if (u.pro_until > t) return u.pro_plan === 'lifetime' ? 'lifetime' : u.pro_plan === 'gift' ? 'gift' : 'month';
+  if (u.pro_until > t) {
+    if (u.pro_plan === 'gift' || !u.paidPaise) return 'gift';
+    return u.pro_plan === 'lifetime' ? 'lifetime' : 'month';
+  }
   return u.pro_until > 0 ? 'expired' : 'free';
 }
 
@@ -251,7 +256,8 @@ const DAY = 86400000;
 
 function adminStats() {
   const t = now();
-  const users = db.prepare('SELECT id, email, created, pro_until, pro_plan FROM users').all();
+  const users = db.prepare(`SELECT id, email, created, pro_until, pro_plan,
+    (SELECT COALESCE(SUM(amount), 0) FROM payments p WHERE p.user_id = users.id) AS paidPaise FROM users`).all();
   const plans = { admin: 0, lifetime: 0, month: 0, gift: 0, expired: 0, free: 0 };
   for (const u of users) plans[bucket(u, t)]++;
   const monthStart = new Date(t); monthStart.setUTCDate(1); monthStart.setUTCHours(0, 0, 0, 0);
@@ -269,6 +275,7 @@ function adminStats() {
     newUsers: { week: users.filter((u) => u.created >= t - 7 * DAY).length, month: users.filter((u) => u.created >= t - 30 * DAY).length },
     revenue: { total: sum(0), thisMonth: sum(monthStart.getTime()) },
     phones: { total: phones.total || 0, active: phones.active || 0 },
+    pendingGrants: db.prepare('SELECT COUNT(*) AS n FROM grants').get().n,
     signups,
     expiring,
   };
@@ -304,6 +311,11 @@ function adminGrant(body) {
   const id = Number(body.userId);
   const u = Number.isInteger(id) && db.prepare('SELECT id, email, pro_until, pro_plan FROM users WHERE id = ?').get(id);
   if (!u) throw new Bad(404, 'No such account');
+  return grantTo(u, body);
+}
+
+/** Give or change a plan on an account row (id, email, pro_until, pro_plan). */
+function grantTo(u, body) {
   if (isAdminEmail(u.email)) throw new Bad(400, 'Admin accounts always have Pro');
   const t = now();
   const left = Math.max(t, u.pro_until);
@@ -320,6 +332,46 @@ function adminGrant(body) {
   db.prepare('UPDATE users SET pro_until = ?, pro_plan = ? WHERE id = ?').run(until, plan, u.id);
   return planFor(u.id);
 }
+
+// ---------- Pro given by email (Admin "Give Pro") ----------
+// An account that exists gets it at once. An email with no account yet gets it when that account is made
+// (password or Google); the grant also lets that email sign up while sign-up is closed.
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const pendingGrant = (email) => db.prepare('SELECT email, plan, days FROM grants WHERE email = ?').get(String(email || '').toLowerCase());
+
+function checkGrantBody(body) {
+  if (body.plan === 'lifetime' || body.plan === 'month') return { plan: body.plan, days: null };
+  if (body.plan === 'days') {
+    const n = Number(body.days);
+    if (!Number.isInteger(n) || n < 1 || n > 3650) throw new Bad(400, 'Days must be a whole number from 1 to 3650');
+    return { plan: 'days', days: n };
+  }
+  throw new Bad(400, 'Unknown plan. Use lifetime, month or days');
+}
+
+function adminGive(body) {
+  const email = String(body.email || '').trim().toLowerCase();
+  if (email.length > 200 || !EMAIL_RE.test(email)) throw new Bad(400, 'Enter a valid email address');
+  if (isAdminEmail(email)) throw new Bad(400, 'Admin accounts always have Pro');
+  const g = checkGrantBody(body);
+  const u = db.prepare('SELECT id, email, pro_until, pro_plan FROM users WHERE email = ?').get(email);
+  if (u) return { status: 'applied', email, plan: grantTo(u, g) };
+  db.prepare('INSERT INTO grants (email, plan, days, created) VALUES (?, ?, ?, ?) ON CONFLICT(email) DO UPDATE SET plan = excluded.plan, days = excluded.days, created = excluded.created')
+    .run(email, g.plan, g.days, now());
+  return { status: 'pending', email };
+}
+
+/** A new account: apply the Pro waiting for its email, if any. */
+function claimGrant(userId, email) {
+  const g = pendingGrant(email);
+  if (!g) return;
+  const u = db.prepare('SELECT id, email, pro_until, pro_plan FROM users WHERE id = ?').get(userId);
+  if (u && !isAdminEmail(u.email)) grantTo(u, { plan: g.plan, days: g.days });
+  db.prepare('DELETE FROM grants WHERE email = ?').run(g.email);
+}
+
+const adminGrants = () => ({ grants: db.prepare('SELECT email, plan, days, created FROM grants ORDER BY created DESC').all() });
 
 const hmac = (secret, text) => crypto.createHmac('sha256', secret).update(text).digest('hex');
 const sameHex = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -678,6 +730,14 @@ const routes = {
   'GET /api/admin/stats': (req) => { requireAdmin(req); return { body: adminStats() }; },
   'GET /api/admin/users': (req) => { requireAdmin(req); return { body: adminUsers(new URL(req.url, 'http://x').searchParams) }; },
   'POST /api/admin/grant': async (req) => { requireAdmin(req); return { body: { plan: adminGrant(await readJson(req)) } }; },
+  'POST /api/admin/give': async (req) => { requireAdmin(req); return { body: adminGive(await readJson(req)) }; },
+  'GET /api/admin/grants': (req) => { requireAdmin(req); return { body: adminGrants() }; },
+  'POST /api/admin/grants/cancel': async (req) => {
+    requireAdmin(req);
+    const email = String((await readJson(req)).email || '').toLowerCase();
+    if (!db.prepare('DELETE FROM grants WHERE email = ?').run(email).changes) throw new Bad(404, 'Nothing waiting for that email');
+    return { body: adminGrants() };
+  },
 
   // --- Verbo Pro ---
 
@@ -742,14 +802,15 @@ const routes = {
   },
 
   'POST /api/signup': async (req, res) => {
-    if (!ALLOW_SIGNUP) throw new Bad(403, 'Sign-up is closed on this server');
     limit('signup:' + clientIp(req), 10, 60 * 60 * 1000);
     const body = await readJson(req);
     const email = str(body.email, 200, 'Email').toLowerCase();
+    if (!ALLOW_SIGNUP && !pendingGrant(email)) throw new Bad(403, 'Sign-up is closed on this server');
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Bad(400, 'Enter a valid email address');
     if (typeof body.password !== 'string' || body.password.length < 10 || body.password.length > 200) throw new Bad(400, 'Use a password of at least 10 characters');
     if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) throw new Bad(409, 'That email already has an account');
     const info = db.prepare('INSERT INTO users (email, pw, created) VALUES (?, ?, ?)').run(email, hashPassword(body.password), now());
+    claimGrant(Number(info.lastInsertRowid), email);
     return { body: { email }, headers: startSession(res, Number(info.lastInsertRowid)) };
   },
 
@@ -996,8 +1057,10 @@ function googleUser({ sub, email, name }) {
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
     return user.id;
   }
-  if (!ALLOW_SIGNUP) throw new Bad(403, 'Sign-up is closed on this server');
-  return Number(db.prepare("INSERT INTO users (email, pw, created, google_sub, name) VALUES (?, '', ?, ?, ?)").run(email, now(), sub, name).lastInsertRowid);
+  if (!ALLOW_SIGNUP && !pendingGrant(email)) throw new Bad(403, 'Sign-up is closed on this server');
+  const id = Number(db.prepare("INSERT INTO users (email, pw, created, google_sub, name) VALUES (?, '', ?, ?, ?)").run(email, now(), sub, name).lastInsertRowid);
+  claimGrant(id, email);
+  return id;
 }
 
 async function googleLogin(pending, params) {
