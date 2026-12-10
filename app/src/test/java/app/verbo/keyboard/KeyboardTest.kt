@@ -1077,19 +1077,13 @@ class KeyboardTest {
     }
 
     @Test
-    fun doubleSpaceOpensTheLanguageCompassAndCentreCancels() {
+    fun doubleSpaceDoesNotOpenAWheel() {
         val keys = ime.keys!!
         layout(root)
         spaceTap(keys)
-        assertEquals("one space is just a space", null, wheelIn(root))
         spaceTap(keys)
-        val wheel = wheelIn(root)!!
-        assertTrue("the second quick space opens the spinning compass", wheel.spinning)
-        layout(root)
-        val centre = Triple(0, wheel.width / 2f, wheel.height * 0.56f)
-        touch(wheel, MotionEvent.ACTION_MOVE, listOf(centre))
-        touch(wheel, MotionEvent.ACTION_UP, listOf(centre))
-        assertEquals("releasing in the middle cancels back to the keys", View.VISIBLE, keys.visibility)
+        assertEquals("two quick spaces open nothing", null, wheelIn(root))
+        assertEquals("the keys stay up", View.VISIBLE, keys.visibility)
     }
 
     @Test
@@ -1873,16 +1867,7 @@ class KeyboardTest {
         val cmpCentre = Triple(0, cmpKeys.width / 2f, cmpKeys.height * 0.97f)
         touch(cmpKeys, MotionEvent.ACTION_MOVE, listOf(cmpCentre))
         touch(cmpKeys, MotionEvent.ACTION_UP, listOf(cmpCentre))
-        // Double-press space: the language compass of every language.
-        spaceTap(cmpKeys)
-        spaceTap(cmpKeys)
-        val lw = wheelIn(cmpRoot)!!
-        layout(cmpRoot)
-        snap(cmpRoot, "panel-languages-compass")
-        val lwCentre = Triple(0, lw.width / 2f, lw.height * 0.56f)
-        touch(lw, MotionEvent.ACTION_MOVE, listOf(lwCentre))
-        touch(lw, MotionEvent.ACTION_UP, listOf(lwCentre))
-        // The double-press typed one space; reset the field so the banner check below is exact.
+        // Reset the field so the banner check below is exact.
         field.text.clear()
         field.text.append(kept)
         android.text.Selection.setSelection(field.text, kept.length)

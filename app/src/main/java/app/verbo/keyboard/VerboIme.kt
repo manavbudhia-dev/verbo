@@ -100,6 +100,8 @@ open class VerboIme : InputMethodService(), KeyboardView.Listener {
     private var lastCorrection: Triple<String, String, String>? = null // typed, replaced with, separator
     private var spaceAfterWordAt = 0L
     private var textField = false
+    private var emailField = false
+    private var emailToken: String? = null // the address being completed in an email field
     private var numericField = false
     private var lastShiftTap = 0L
     internal var suggestions: List<String> = emptyList()
@@ -610,6 +612,19 @@ open class VerboIme : InputMethodService(), KeyboardView.Listener {
         scheduleAuto()
     }
 
+    /** Remember the addresses in an email field (on the phone) so they can be suggested next time. */
+    private fun learnEmails() {
+        if (!emailField) return
+        val ic = currentInputConnection ?: return
+        val text = ic.getTextBeforeCursor(400, 0)?.toString().orEmpty() + ic.getTextAfterCursor(400, 0)?.toString().orEmpty()
+        EmailSuggest.found(text).forEach { store.addEmail(it) }
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        learnEmails()
+        super.onFinishInputView(finishingInput)
+    }
+
     /** What the user has typed in this field, read at word ends, so a sent message can be learned from. */
     private var draft = ""
     private var lastWasBackspace = false
@@ -693,6 +708,7 @@ open class VerboIme : InputMethodService(), KeyboardView.Listener {
         val wantsAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0 &&
             action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED
         if (wantsAction && action == EditorInfo.IME_ACTION_SEND) { noteDraft(); learnDraft() }
+        learnEmails()
         if (wantsAction) ic.performEditorAction(action) else ic.commitText("\n", 1)
         expected.clear()
         expectedAt.clear()
@@ -732,12 +748,6 @@ open class VerboIme : InputMethodService(), KeyboardView.Listener {
         val id = wheelIds.getOrNull(index) ?: return
         feedback(KeyboardView.Type.ENTER)
         runShortcut(id)
-    }
-
-    /** Space tapped twice: the language compass, spun by its blue rim. */
-    override fun onSpaceDouble() {
-        feedback(KeyboardView.Type.ENTER)
-        showLanguages(compass = true)
     }
 
     /** A wheel slot or a held key: a tool id, "act:Name", "skill:Name", "app:key" or "text:words". */
@@ -1457,8 +1467,11 @@ open class VerboIme : InputMethodService(), KeyboardView.Listener {
             voicePartial = ""
             syncIfStale()
         }
+        learnEmails()
         val type = info?.inputType ?: 0
         val variation = type and InputType.TYPE_MASK_VARIATION
+        emailField = type and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
+            (variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS || variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS)
         textField = type and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT && !isPasswordField() &&
             type and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS == 0 &&
             variation != InputType.TYPE_TEXT_VARIATION_URI && variation != InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS &&
@@ -1492,8 +1505,16 @@ open class VerboIme : InputMethodService(), KeyboardView.Listener {
         suggestions = emptyList()
         slashMatches = emptyList()
         highlighted = -1
+        emailToken = null
         val typed = word.toString()
-        if (typed.isNotEmpty() && typed[0] == '/') {
+        if (emailField) {
+            val ic = currentInputConnection
+            if (suggestOn && ic != null && TextUtils.isEmpty(ic.getSelectedText(0))) {
+                val token = EmailSuggest.token(ic.getTextBeforeCursor(120, 0)?.toString().orEmpty())
+                suggestions = EmailSuggest.suggest(token, store.emails)
+                if (suggestions.isNotEmpty()) emailToken = token
+            }
+        } else if (typed.isNotEmpty() && typed[0] == '/') {
             val query = typed.substring(1).lowercase()
             slashMatches = skills.filter { it.name.lowercase().replace(" ", "").startsWith(query) }.take(3)
         } else if (suggestOn && textField && !midWord && typed.isNotEmpty()) {
@@ -1559,6 +1580,21 @@ open class VerboIme : InputMethodService(), KeyboardView.Listener {
             return
         }
         val chosen = suggestions.getOrNull(index) ?: return
+        emailToken?.let { token ->
+            // Email field: swap the partial address for the whole one, with no space after it.
+            if (ic.getTextBeforeCursor(token.length, 0)?.toString() == token) {
+                ic.beginBatchEdit()
+                ic.deleteSurroundingText(token.length, 0)
+                ic.commitText(chosen, 1)
+                ic.endBatchEdit()
+                expect(chosen.length - token.length)
+            }
+            word.setLength(0)
+            swiped = null
+            lastTyped = chosen.last()
+            updateSuggestions()
+            return
+        }
         swiped?.let { w ->
             // Another reading of the swipe: swap the word that went in.
             swiped = null

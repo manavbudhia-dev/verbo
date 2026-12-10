@@ -1571,7 +1571,7 @@ class PageActivity : Activity() {
         column.addView(ui.rows(ui.row(R.drawable.ic_keyboard, "English (US)", "Typing layout · QWERTY", ui.icon(R.drawable.ic_check, 20, ui.iconTint))))
         note(column, "English is the only typing layout so far. Skills and voice still work in other languages: the assistant answers in the language you write in.")
         column.addView(ui.section(R.drawable.ic_languages, "Translate into"))
-        note(column, "Slide to a flag and let go to add or remove that language. Your languages come first, just like the keyboard's Translate wheel; spare slots suggest new ones. On the keyboard, double-press space to spin through every language — whatever you pick is saved here.")
+        note(column, "Slide to a flag and let go to add or remove that language. Your languages come first, just like the keyboard's Translate wheel; spare slots suggest new ones. Whatever you pick on the keyboard is saved here.")
         val picker = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             background = ui.shape(ui.card, 12, ui.line)
