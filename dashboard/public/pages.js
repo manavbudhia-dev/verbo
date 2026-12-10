@@ -35,11 +35,19 @@ function authView() {
           mode === 'signup' ? 'I have an account' : 'Create an account')));
     formSide.replaceChildren(h('div', { class: 'card' },
       h('h2', { style: 'font-size:1.45rem' }, mode === 'signup' ? 'Create your account' : 'Welcome back'),
-      h('p', { class: 'muted', style: 'margin:6px 0 20px' }, 'One account for the web and the Verbo app on your phone.'),
+      h('p', { class: 'muted', style: 'margin:6px 0 20px' }, state.adminHost ? 'Admin accounts only.' : 'One account for the web and the Verbo app on your phone.'),
       state.googleLogin && [googleButton('Continue with Google'), h('div', { class: 'or' }, 'or use email')],
       form));
   };
   draw();
+  if (state.adminHost) {
+    return h('div', { class: 'auth' },
+      h('div', { class: 'pitch' },
+        h('div', { class: 'brand' }, h('span', { class: 'logo' }, 'V'), h('div', null, h('b', null, 'Verbo Admin'), h('small', null, 'Owner only'))),
+        h('h1', null, 'Admin'),
+        h('p', null, 'Users, plans and payments. Sign in with an admin account.')),
+      formSide);
+  }
   return h('div', { class: 'auth' },
     h('div', { class: 'pitch' },
       h('div', { class: 'brand' }, h('span', { class: 'logo' }, 'V'), h('div', null, h('b', null, 'Verbo'), h('small', null, 'AI agentic keyboard'))),
@@ -464,6 +472,120 @@ function proTab() {
   ];
 }
 
+// ---------- Admin (owner only) ----------
+
+const PLAN_NAMES = { admin: 'Admin', lifetime: 'Lifetime', month: 'Monthly', gift: 'Gift', expired: 'Expired', free: 'Free' };
+const planPill = (plan) => h('span', { class: 'pill ' + (plan === 'lifetime' || plan === 'month' ? 'ok' : plan === 'free' || plan === 'expired' ? 'off' : '') }, PLAN_NAMES[plan] || plan);
+const shortDate = (ms) => (ms ? new Date(ms).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—');
+const ago = (ms) => {
+  if (!ms) return 'never';
+  const d = Math.floor((Date.now() - ms) / 86400000);
+  return d <= 0 ? 'today' : d === 1 ? 'yesterday' : d + ' days ago';
+};
+
+async function loadAdmin() {
+  const a = state.adminView;
+  const q = new URLSearchParams({ q: a.q, plan: a.plan, page: String(a.page) });
+  const [stats, users] = await Promise.all([api('GET', '/api/admin/stats'), api('GET', '/api/admin/users?' + q)]);
+  Object.assign(a, { stats, users });
+}
+
+let adminSearchTimer;
+function adminSearch(input) {
+  state.adminView.q = input.value;
+  state.adminView.page = 0;
+  clearTimeout(adminSearchTimer);
+  adminSearchTimer = setTimeout(async () => { await loadAdmin().catch((e) => toast(e.message)); renderKeepingFocus(input); }, 250);
+}
+
+async function adminRefresh() {
+  try { await loadAdmin(); render(); } catch (e) { toast(e.message); }
+}
+
+function grantDialog(user) {
+  modal('Change plan', (close) => {
+    const days = h('input', { type: 'number', min: 1, max: 3650, value: 30, style: 'width:90px' });
+    const run = async (plan) => {
+      try {
+        await api('POST', '/api/admin/grant', { userId: user.id, plan, days: Number(days.value) });
+        close();
+        toast(`${user.email}: plan updated. Their phones get it on the next sync`);
+        adminRefresh();
+      } catch (e) { toast(e.message); }
+    };
+    return h('div', null,
+      h('p', { class: 'muted' }, user.email, ' · now ', PLAN_NAMES[user.plan], user.until && user.plan !== 'lifetime' ? ' until ' + shortDate(user.until) : ''),
+      h('div', { class: 'actions', style: 'flex-wrap:wrap' },
+        h('button', { class: 'btn primary', onclick: () => run('lifetime') }, 'Lifetime'),
+        h('button', { class: 'btn', onclick: () => run('month') }, '+30 days (monthly)')),
+      h('div', { class: 'row', style: 'margin-top:12px;gap:8px' }, h('span', null, 'Gift'), days, h('span', null, 'days'),
+        h('button', { class: 'btn', onclick: () => run('days') }, 'Give')),
+      h('div', { class: 'actions', style: 'margin-top:16px' },
+        h('button', { class: 'btn ghost danger', onclick: () => run('free') }, 'Move to Free'),
+        h('button', { class: 'btn ghost', onclick: close }, 'Cancel')));
+  });
+}
+
+function adminTab() {
+  const a = state.adminView;
+  const s = a.stats;
+  const head = h('div', { class: 'head' }, h('div', null, h('h1', null, 'Admin'), h('p', { class: 'muted sub' }, 'Every account on this server, its plan and what has been paid. Only you can see this page.')));
+  if (!s || !a.users) return [head, h('div', { class: 'card' }, h('p', { class: 'muted' }, 'Loading…'))];
+  const tile = (label, value, sub) => h('div', { class: 'card tilestat' }, h('div', { class: 'muted small' }, label), h('b', null, value), sub && h('div', { class: 'muted small' }, sub));
+  const paidPct = s.users ? Math.round((s.paid / s.users) * 100) : 0;
+  const maxDay = Math.max(1, ...s.signups.map((d) => d.n));
+  const order = ['lifetime', 'month', 'gift', 'free', 'expired', 'admin'];
+  const maxPlan = Math.max(1, ...order.map((p) => s.plans[p]));
+  const u = a.users;
+  const pages = Math.max(1, Math.ceil(u.total / u.pageSize));
+  const go2 = (page) => { a.page = page; adminRefresh(); };
+  return [
+    head,
+    h('div', { class: 'tiles' },
+      tile('Total users', String(s.users), `+${s.newUsers.week} this week · +${s.newUsers.month} in 30 days`),
+      tile('Paid users', String(s.paid), `${paidPct}% of users · ${s.plans.lifetime} lifetime · ${s.plans.month} monthly`),
+      tile('Free users', String(s.plans.free + s.plans.expired), `${s.plans.expired} with an expired plan`),
+      tile('Revenue this month', rupees(s.revenue.thisMonth.paise), `${s.revenue.thisMonth.n} payments`),
+      tile('Revenue all time', rupees(s.revenue.total.paise), `${s.revenue.total.n} payments`),
+      tile('Phones', String(s.phones.total), `${s.phones.active} synced in the last 7 days`)),
+    h('div', { class: 'admingrid' },
+      h('div', { class: 'card bars' }, h('h2', null, 'Users by plan'),
+        order.map((p) => h('div', { class: 'bar' }, h('span', null, PLAN_NAMES[p]), h('div', { class: 'track' }, h('div', { style: `width:${(s.plans[p] / maxPlan) * 100}%` })), h('span', null, String(s.plans[p]))))),
+      h('div', { class: 'card' }, h('h2', null, 'Signups, last 30 days'),
+        h('div', { style: 'display:flex;align-items:flex-end;gap:3px;height:120px;margin-top:12px' },
+          s.signups.map((d) => h('div', { title: `${d.day}: ${d.n}`, style: `flex:1;min-height:2px;height:${(d.n / maxDay) * 100}%;border-radius:3px 3px 0 0;background:linear-gradient(180deg,var(--accent-2),var(--accent))` }))),
+        h('div', { class: 'row muted small', style: 'margin-top:6px' }, h('span', { class: 'grow' }, s.signups[0].day), h('span', null, 'today'))),
+      h('div', { class: 'card' }, h('h2', null, 'Plans ending in 7 days'),
+        s.expiring.length === 0 ? h('p', { class: 'muted small' }, 'None. Nobody\'s plan runs out this week.')
+          : s.expiring.map((e) => h('div', { class: 'setting' }, h('div', { class: 'what' }, h('div', null, e.email), h('p', { class: 'muted small' }, PLAN_NAMES[e.plan] + ' · ends ' + shortDate(e.until))))))),
+    h('div', { class: 'card', style: 'margin-top:16px' },
+      h('div', { class: 'row', style: 'flex-wrap:wrap;gap:10px' },
+        h('h2', { class: 'grow' }, `Users (${u.total})`),
+        h('label', { class: 'search', style: 'max-width:280px' }, icon('search'),
+          h('input', { type: 'search', placeholder: 'Search email or name', value: a.q, 'aria-label': 'Search users', oninput: (e) => adminSearch(e.target) })),
+        Object.assign(select(a.plan, [['all', 'All plans'], ['paid', 'Paid'], ['lifetime', 'Lifetime'], ['month', 'Monthly'], ['gift', 'Gift'], ['free', 'Free'], ['expired', 'Expired'], ['admin', 'Admin']],
+          (v) => { a.plan = v; a.page = 0; adminRefresh(); }, 'Filter by plan'), { style: 'width:auto' }),
+        h('button', { class: 'btn small', onclick: adminRefresh }, 'Refresh')),
+      h('div', { style: 'overflow-x:auto;margin-top:12px' },
+        h('table', { class: 'admintable' },
+          h('thead', null, h('tr', null, ['User', 'Plan', 'Ends', 'Paid', 'Phones', 'Last sync', 'Joined', ''].map((c) => h('th', null, c)))),
+          h('tbody', null, u.users.length === 0 ? h('tr', null, h('td', { colSpan: 8, class: 'muted' }, 'No accounts match.'))
+            : u.users.map((x) => h('tr', null,
+              h('td', null, h('div', null, x.email), x.name && h('div', { class: 'muted small' }, x.name)),
+              h('td', null, planPill(x.plan)),
+              h('td', null, x.plan === 'lifetime' || x.plan === 'admin' ? 'never' : shortDate(x.until)),
+              h('td', null, x.paid ? rupees(x.paid) : '—'),
+              h('td', null, String(x.phones)),
+              h('td', null, ago(x.lastSeen)),
+              h('td', null, shortDate(x.created)),
+              h('td', null, x.plan !== 'admin' && h('button', { class: 'btn small', onclick: () => grantDialog(x) }, 'Change plan'))))))),
+      pages > 1 && h('div', { class: 'row', style: 'justify-content:flex-end;gap:8px;margin-top:12px' },
+        h('button', { class: 'btn small', disabled: u.page === 0, onclick: () => go2(u.page - 1) }, 'Previous'),
+        h('span', { class: 'muted small' }, `Page ${u.page + 1} of ${pages}`),
+        h('button', { class: 'btn small', disabled: u.page + 1 >= pages, onclick: () => go2(u.page + 1) }, 'Next'))),
+  ];
+}
+
 // ---------- shell ----------
 
 const TABS = [
@@ -475,15 +597,28 @@ const TABS = [
   ['analytics', 'Analytics', 'chart', analyticsTab],
   ['pro', 'Pro', 'zap', proTab],
   ['settings', 'Settings', 'settings', settingsTab],
+  ['admin', 'Admin', 'users', adminTab],
 ];
+// The Admin tab is shown only to accounts in ADMIN_EMAILS (the server checks again on every request).
+const visibleTabs = () => TABS.filter((t) => t[0] !== 'admin' || state.admin);
 
 async function go(tab) {
   state.tab = tab;
   if (tab !== 'agents') state.editing = null;
   if (tab === 'settings') state.devices = await api('GET', '/api/devices').catch(() => state.devices);
   if (tab === 'pro') state.billing = await api('GET', '/api/billing').catch(() => state.billing);
+  if (tab === 'admin') { render(); await loadAdmin().catch((e) => toast(e.message)); }
   render();
   window.scrollTo(0, 0);
+}
+
+// Dark -> Light -> System -> Dark. The icon shows the current choice.
+const THEMES = { dark: ['moon', 'Dark'], light: ['sun', 'Light'], system: ['monitor', 'Same as this computer'] };
+function themeButton() {
+  const mode = window.themeMode ? window.themeMode() : 'dark';
+  const next = mode === 'dark' ? 'light' : mode === 'light' ? 'system' : 'dark';
+  return h('button', { class: 'themebtn', title: 'Theme: ' + THEMES[mode][1] + ' (click for ' + THEMES[next][1] + ')', 'aria-label': 'Theme: ' + THEMES[mode][1],
+    onclick: () => { window.setTheme(next); toast('Theme: ' + THEMES[next][1]); render(); } }, icon(THEMES[mode][0]));
 }
 
 function accountMenu() {
@@ -496,16 +631,36 @@ function accountMenu() {
       h('button', { class: 'btn ghost danger', onclick: async () => {
         await api('POST', '/api/logout').catch(() => {});
         close();
-        Object.assign(state, { email: null, config: null, code: null, chat: [], editing: null });
+        Object.assign(state, { email: null, config: null, code: null, chat: [], editing: null, admin: false });
         render();
       } }, icon('log_out'), 'Sign out'))));
 }
 
 const TITLES = { skills: ['My skills', 'Skills are AI instructions your keyboard can run on any text you type.'], connections: ['Connections', 'Connect your apps so skills and agents can read, write and act for you.'] };
 
+/** The admin address: only the Admin page, no user dashboard. */
+function renderAdminHost() {
+  if (!state.email) return app.replaceChildren(authView());
+  const signOut = async () => {
+    await api('POST', '/api/logout').catch(() => {});
+    Object.assign(state, { email: null, admin: false });
+    render();
+  };
+  const body = state.admin ? adminTab()
+    : h('div', { class: 'card' }, h('h2', null, 'Not an admin account'), h('p', { class: 'muted', style: 'margin:6px 0 14px' }, state.email + ' cannot open this page.'),
+      h('button', { class: 'btn', onclick: signOut }, icon('log_out'), 'Sign out'));
+  app.replaceChildren(h('main', { style: 'max-width:1280px;margin:0 auto' },
+    h('div', { class: 'topbar' },
+      h('div', { class: 'brand', style: 'flex:1' }, h('span', { class: 'logo' }, 'V'), h('div', null, h('b', null, 'Verbo Admin'), h('small', null, state.email))),
+      themeButton(),
+      h('button', { class: 'btn small', onclick: signOut }, icon('log_out'), 'Sign out')),
+    body));
+}
+
 function render() {
+  if (state.adminHost) return renderAdminHost();
   if (!state.email || !state.config) return app.replaceChildren(authView());
-  const current = TABS.find((t) => t[0] === state.tab) || TABS[0];
+  const current = visibleTabs().find((t) => t[0] === state.tab) || TABS[0];
   const title = TITLES[current[0]];
   const search = current[0] === 'skills' && h('label', { class: 'search' }, icon('search'),
     h('input', { type: 'search', placeholder: 'Search skills, agents or actions…', value: state.search, 'aria-label': 'Search skills',
@@ -514,7 +669,7 @@ function render() {
   app.replaceChildren(h('div', { class: 'shell' },
     h('aside', { class: 'side' },
       h('div', { class: 'brand' }, h('span', { class: 'logo' }, 'V'), h('div', null, h('b', null, 'Verbo'), h('small', null, 'AI agentic keyboard'))),
-      h('nav', { 'aria-label': 'Sections' }, TABS.map(([id, name, ic, , badge]) =>
+      h('nav', { 'aria-label': 'Sections' }, visibleTabs().map(([id, name, ic, , badge]) =>
         h('button', { 'aria-current': id === current[0] ? 'page' : null, onclick: () => go(id) }, icon(ic), name, badge && h('span', { class: 'badge' }, badge)))),
       h('div', { class: 'promo' }, h('div', { class: 'key3d', style: 'position:relative;right:auto;top:auto;width:64px;height:64px;font-size:1.8rem;margin:0 auto;border-radius:16px' }, '⚡'),
         h('h3', null, 'Verbo for mobile'), h('p', null, state.devices.length ? `${state.devices.length} phone${state.devices.length > 1 ? 's' : ''} syncing` : 'Take your skills anywhere with the AI keyboard.'),
@@ -523,6 +678,7 @@ function render() {
       !editing && h('div', { class: 'topbar' },
         title ? h('div', { class: 'titles' }, h('h1', null, title[0]), h('p', { class: 'muted sub' }, title[1])) : h('div', { class: 'titles' }),
         search,
+        themeButton(),
         h('button', { class: 'avatar', 'aria-label': 'Account', title: state.email, onclick: accountMenu }, (state.name || state.email || '?')[0].toUpperCase())),
       // Pages with their own heading drop the duplicate one under the top bar.
       title ? stripHead(current[3]()) : current[3]())));
@@ -534,7 +690,16 @@ function stripHead(nodes) {
 }
 
 async function load() {
-  [state.config, state.devices, state.billing] = await Promise.all([api('GET', '/api/config'), api('GET', '/api/devices'), api('GET', '/api/billing').catch(() => null)]);
+  if (state.adminHost) {
+    const me = await api('GET', '/api/me');
+    Object.assign(state, { email: me.email, admin: !!me.admin });
+    render();
+    if (state.admin) { await loadAdmin().catch((e) => toast(e.message)); render(); }
+    return;
+  }
+  let me;
+  [state.config, state.devices, state.billing, me] = await Promise.all([api('GET', '/api/config'), api('GET', '/api/devices'), api('GET', '/api/billing').catch(() => null), api('GET', '/api/me').catch(() => null)]);
+  state.admin = !!me?.admin;
   render();
   if (!local.get('tour')) setTimeout(() => tour(), 400);
 }
@@ -559,8 +724,9 @@ async function load() {
       setTimeout(() => toast(google === 'connected' ? 'Google connected' : 'Google sign-in did not complete'), 300);
     }
     const me = await api('GET', '/api/me');
-    Object.assign(state, { allowSignup: me.allowSignup, googleLogin: me.googleLogin, email: me.email, name: me.name || '' });
-    if (me.email) await load(); else render();
+    Object.assign(state, { allowSignup: me.allowSignup, googleLogin: me.googleLogin, email: me.email, name: me.name || '', adminHost: !!me.adminHost });
+    if (state.adminHost) document.title = 'Verbo Admin';
+    if (me.email) { await load(); if (state.tab === 'admin' && state.admin && !state.adminHost) go('admin'); } else render();
   } catch (e) {
     app.replaceChildren(h('div', { class: 'formside', style: 'min-height:100vh' }, h('div', { class: 'card' }, 'Could not reach the server. ' + e.message)));
   }

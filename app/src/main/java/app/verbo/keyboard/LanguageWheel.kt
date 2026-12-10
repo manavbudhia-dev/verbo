@@ -72,7 +72,7 @@ class LanguageWheel(a: Context) : View(a) {
     /** Each icon the compass locks onto, for a soft tick of feedback. */
     var onTurn: () -> Unit = {}
 
-    /** Open straight into the 360° compass (double-press space). */
+    /** Open straight into the 360° compass. */
     fun spin() {
         compass = true
         spin.reset()

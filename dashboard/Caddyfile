@@ -1,4 +1,6 @@
-{$DOMAIN} {
+# DOMAIN is the dashboard. ADMIN_DOMAIN (optional) is the owner's Admin page, e.g. admin.verbo.example.com:
+# point its DNS at this server too and Caddy gets a certificate for it. Left empty, only DOMAIN is served.
+{$DOMAIN} {$ADMIN_DOMAIN} {
 	encode gzip
 	reverse_proxy dashboard:8080
 }

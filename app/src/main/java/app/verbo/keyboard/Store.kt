@@ -478,6 +478,14 @@ class Store(context: Context) {
         prefs?.edit()?.putString("clip_history", (listOf(t) + clipHistory.filter { it != t }).take(20).joinToString("\u0001"))?.apply()
     }
 
+    /** Email addresses typed into email fields, newest first, kept on the phone only. */
+    val emails: List<String> get() = str("emails").split("\u0001").filter { it.isNotBlank() }
+    fun addEmail(address: String) {
+        val t = address.trim()
+        if (t.isEmpty() || t.length > 120) return
+        prefs?.edit()?.putString("emails", (listOf(t) + emails.filter { !it.equals(t, ignoreCase = true) }).take(10).joinToString("\u0001"))?.apply()
+    }
+
     /** Learn how the user writes from messages they send. The messages stay on the phone; only a one-line summary is used. */
     var learnStyle: Boolean get() = bool("learn_style", true); set(v) = put("learn_style", v)
     val styleSamples: List<String> get() = str("style_samples").split("\u0001").filter { it.isNotBlank() }

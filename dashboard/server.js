@@ -49,6 +49,10 @@ const LIFETIME_UNTIL = Date.UTC(2100, 0, 1);
 const DEVICE_LIMIT = Math.max(1, Number(process.env.DEVICE_LIMIT || 3));
 // Accounts that always have Pro (the owner, testers), by email, comma-separated.
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+// The owner's Admin page lives only on this host (e.g. admin.verbo.example.com). Users on the main address never see it,
+// and the admin host serves nothing but the Admin page. Unset: the Admin tab shows on the main dashboard for ADMIN_EMAILS.
+const ADMIN_HOST = (process.env.ADMIN_HOST || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+const ADMIN_ORIGIN = ADMIN_HOST ? (process.env.INSECURE_COOKIES === '1' ? 'http://' : 'https://') + ADMIN_HOST : '';
 // Everything a paid plan unlocks, as the phone and the dashboard show it.
 const PRO_FEATURES = ['assistant', 'apps', 'autoActions', 'incoming', 'google'];
 
@@ -76,6 +80,7 @@ for (const sql of [
   'ALTER TABLE pair_codes ADD COLUMN challenge TEXT', // app sign-in: only the phone that started it can use the code
   'ALTER TABLE users ADD COLUMN pro_until INTEGER NOT NULL DEFAULT 0', // Verbo Pro until this time (ms); 0 = free
   'ALTER TABLE users ADD COLUMN pro_plan TEXT', // month | lifetime | gift
+  'ALTER TABLE sessions ADD COLUMN admin INTEGER NOT NULL DEFAULT 0', // 1 = signed in on the admin address; only valid there
   'ALTER TABLE devices ADD COLUMN device_key TEXT', // a hash of the phone's own id: signing in again on it replaces its old entry
 ]) { try { db.exec(sql); } catch { /* already there */ } }
 db.exec(`
@@ -184,7 +189,7 @@ function saveConfig(userId, config) {
 function planFor(userId) {
   const u = db.prepare('SELECT email, pro_until, pro_plan FROM users WHERE id = ?').get(userId);
   if (!u) return { pro: false, plan: 'free', until: 0, features: [], deviceLimit: DEVICE_LIMIT };
-  if (ADMIN_EMAILS.includes(String(u.email).toLowerCase())) return { pro: true, plan: 'lifetime', until: LIFETIME_UNTIL, features: PRO_FEATURES, deviceLimit: DEVICE_LIMIT };
+  if (isAdminEmail(u.email)) return { pro: true, plan: 'lifetime', until: LIFETIME_UNTIL, features: PRO_FEATURES, deviceLimit: DEVICE_LIMIT };
   const pro = u.pro_until > now();
   return { pro, plan: pro ? (u.pro_plan || 'month') : 'free', until: pro ? u.pro_until : 0, features: pro ? PRO_FEATURES : [], deviceLimit: DEVICE_LIMIT };
 }
@@ -212,6 +217,108 @@ function paid(paymentId, linkId) {
     .run(paymentId, link.user_id, link.plan, link.amount, now()).changes > 0;
   if (fresh) grantPro(link.user_id, link.plan, PLANS[link.plan]?.days);
   return true;
+}
+
+// ---------- admin (the owner's view of every account) ----------
+
+const isAdminEmail = (email) => ADMIN_EMAILS.includes(String(email || '').toLowerCase());
+
+const hostOf = (req) => String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
+/** This request came in on the admin address. */
+const onAdminHost = (req) => !!ADMIN_HOST && hostOf(req) === ADMIN_HOST;
+/** The Admin page may be used on this address: only the admin host when one is set, otherwise anywhere. */
+const adminHere = (req) => !ADMIN_HOST || onAdminHost(req);
+// All the admin host answers. Everything else there is "Not found", so it can't be used as a second dashboard.
+const ADMIN_HOST_ROUTES = new Set(['GET /api/me', 'POST /api/login', 'POST /api/logout', 'GET /api/auth/google', 'GET /api/google/callback']);
+
+/** The signed-in account, if its email is in ADMIN_EMAILS and this is the admin address. Anyone else gets a plain "Not found". */
+function requireAdmin(req) {
+  if (!adminHere(req)) throw new Bad(404, 'Not found');
+  const userId = requireUser(req);
+  const u = db.prepare('SELECT email FROM users WHERE id = ?').get(userId);
+  if (!u || !isAdminEmail(u.email)) throw new Bad(404, 'Not found');
+  return userId;
+}
+
+/** Which bucket an account is in: admin, lifetime, month, gift, expired or free. */
+function bucket(u, t) {
+  if (isAdminEmail(u.email)) return 'admin';
+  if (u.pro_until > t) return u.pro_plan === 'lifetime' ? 'lifetime' : u.pro_plan === 'gift' ? 'gift' : 'month';
+  return u.pro_until > 0 ? 'expired' : 'free';
+}
+
+const DAY = 86400000;
+
+function adminStats() {
+  const t = now();
+  const users = db.prepare('SELECT id, email, created, pro_until, pro_plan FROM users').all();
+  const plans = { admin: 0, lifetime: 0, month: 0, gift: 0, expired: 0, free: 0 };
+  for (const u of users) plans[bucket(u, t)]++;
+  const monthStart = new Date(t); monthStart.setUTCDate(1); monthStart.setUTCHours(0, 0, 0, 0);
+  const sum = (since) => db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS paise FROM payments WHERE created >= ?').get(since);
+  const day0 = Math.floor(t / DAY) * DAY - 29 * DAY;
+  const signups = Array.from({ length: 30 }, (_, i) => ({ day: new Date(day0 + i * DAY).toISOString().slice(0, 10), n: 0 }));
+  for (const u of users) { const i = Math.floor((u.created - day0) / DAY); if (i >= 0 && i < 30) signups[i].n++; }
+  const expiring = users.filter((u) => !isAdminEmail(u.email) && u.pro_plan !== 'lifetime' && u.pro_until > t && u.pro_until < t + 7 * DAY)
+    .sort((a, b) => a.pro_until - b.pro_until).map((u) => ({ id: u.id, email: u.email, until: u.pro_until, plan: u.pro_plan || 'month' }));
+  const phones = db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN last_seen >= ? THEN 1 ELSE 0 END) AS active FROM devices').get(t - 7 * DAY);
+  return {
+    users: users.length,
+    paid: plans.lifetime + plans.month,
+    plans,
+    newUsers: { week: users.filter((u) => u.created >= t - 7 * DAY).length, month: users.filter((u) => u.created >= t - 30 * DAY).length },
+    revenue: { total: sum(0), thisMonth: sum(monthStart.getTime()) },
+    phones: { total: phones.total || 0, active: phones.active || 0 },
+    signups,
+    expiring,
+  };
+}
+
+const ADMIN_PAGE = 50;
+
+function adminUsers(q) {
+  const t = now();
+  const search = (q.get('q') || '').trim().toLowerCase().slice(0, 100);
+  const want = q.get('plan') || 'all';
+  const rows = db.prepare(`
+    SELECT u.id, u.email, u.name, u.created, u.pro_until, u.pro_plan,
+      (SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id) AS phones,
+      (SELECT MAX(last_seen) FROM devices d WHERE d.user_id = u.id) AS lastSeen,
+      (SELECT COALESCE(SUM(amount), 0) FROM payments p WHERE p.user_id = u.id) AS paidPaise
+    FROM users u WHERE (? = '' OR instr(lower(u.email), ?) > 0 OR instr(lower(COALESCE(u.name, '')), ?) > 0)
+    ORDER BY u.created DESC`).all(search, search, search);
+  const list = rows.map((u) => ({ ...u, plan: bucket(u, t) }))
+    .filter((u) => want === 'all' || (want === 'paid' ? u.plan === 'lifetime' || u.plan === 'month' : u.plan === want));
+  const page = Math.max(0, Number(q.get('page')) || 0);
+  return {
+    total: list.length, page, pageSize: ADMIN_PAGE,
+    users: list.slice(page * ADMIN_PAGE, (page + 1) * ADMIN_PAGE).map((u) => ({
+      id: u.id, email: u.email, name: u.name || '', created: u.created, plan: u.plan, until: u.pro_until > t ? u.pro_until : 0,
+      phones: u.phones, lastSeen: u.lastSeen || 0, paid: u.paidPaise,
+    })),
+  };
+}
+
+/** The same changes as `node grant.js`: lifetime, month (+30 days), days N (gift) or free. */
+function adminGrant(body) {
+  const id = Number(body.userId);
+  const u = Number.isInteger(id) && db.prepare('SELECT id, email, pro_until, pro_plan FROM users WHERE id = ?').get(id);
+  if (!u) throw new Bad(404, 'No such account');
+  if (isAdminEmail(u.email)) throw new Bad(400, 'Admin accounts always have Pro');
+  const t = now();
+  const left = Math.max(t, u.pro_until);
+  let until; let plan;
+  if (body.plan === 'lifetime') { until = LIFETIME_UNTIL; plan = 'lifetime'; }
+  else if (body.plan === 'month') { until = left + 30 * DAY; plan = u.pro_plan === 'lifetime' && u.pro_until > t ? 'lifetime' : 'month'; }
+  else if (body.plan === 'days') {
+    const n = Number(body.days);
+    if (!Number.isInteger(n) || n < 1 || n > 3650) throw new Bad(400, 'Days must be a whole number from 1 to 3650');
+    until = left + n * DAY; plan = u.pro_plan === 'lifetime' && u.pro_until > t ? 'lifetime' : 'gift';
+  } else if (body.plan === 'free') { until = 0; plan = null; }
+  else throw new Bad(400, 'Unknown plan. Use lifetime, month, days or free');
+  if (plan === 'lifetime') until = LIFETIME_UNTIL;
+  db.prepare('UPDATE users SET pro_until = ?, pro_plan = ? WHERE id = ?').run(until, plan, u.id);
+  return planFor(u.id);
 }
 
 const hmac = (secret, text) => crypto.createHmac('sha256', secret).update(text).digest('hex');
@@ -525,9 +632,9 @@ const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 const cookie = (value, maxAgeSec) =>
   `verbo_session=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${INSECURE_COOKIES ? '' : '; Secure'}`;
 
-function startSession(res, userId) {
+function startSession(res, userId, admin = false) {
   const token = randomToken();
-  db.prepare('INSERT INTO sessions (token_hash, user_id, expires) VALUES (?, ?, ?)').run(sha(token), userId, now() + SESSION_MS);
+  db.prepare('INSERT INTO sessions (token_hash, user_id, expires, admin) VALUES (?, ?, ?, ?)').run(sha(token), userId, now() + SESSION_MS, admin ? 1 : 0);
   return { 'Set-Cookie': cookie(token, SESSION_MS / 1000) };
 }
 
@@ -535,9 +642,12 @@ function sessionToken(req) {
   return /(?:^|;\s*)verbo_session=([^;]+)/.exec(req.headers.cookie || '')?.[1];
 }
 
+/** With an admin address, a session works only where it was made: admin sessions there, dashboard sessions here. */
+const sessionHere = (req) => (ADMIN_HOST && onAdminHost(req) ? 1 : 0);
+
 function requireUser(req) {
   const token = sessionToken(req);
-  const row = token && db.prepare('SELECT user_id FROM sessions WHERE token_hash = ? AND expires > ?').get(sha(token), now());
+  const row = token && db.prepare('SELECT user_id FROM sessions WHERE token_hash = ? AND expires > ? AND admin = ?').get(sha(token), now(), sessionHere(req));
   if (!row) throw new Bad(401, 'Sign in first');
   return row.user_id;
 }
@@ -558,9 +668,16 @@ const newCode = () => Array.from(crypto.randomBytes(8), (b) => CODE_ALPHABET[b %
 const routes = {
   'GET /api/me': (req) => {
     const token = sessionToken(req);
-    const row = token && db.prepare('SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires > ?').get(sha(token), now());
-    return { body: { email: row?.email ?? null, name: row?.name || '', allowSignup: ALLOW_SIGNUP, googleLogin: GOOGLE_ON, plan: row ? planFor(row.id) : null } };
+    const row = token && db.prepare('SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires > ? AND s.admin = ?').get(sha(token), now(), sessionHere(req));
+    return { body: { email: row?.email ?? null, name: row?.name || '', allowSignup: ALLOW_SIGNUP && !onAdminHost(req), googleLogin: GOOGLE_ON, plan: row ? planFor(row.id) : null,
+      admin: !!row && isAdminEmail(row.email) && adminHere(req), adminHost: onAdminHost(req) } };
   },
+
+  // --- Admin: only for ADMIN_EMAILS ---
+
+  'GET /api/admin/stats': (req) => { requireAdmin(req); return { body: adminStats() }; },
+  'GET /api/admin/users': (req) => { requireAdmin(req); return { body: adminUsers(new URL(req.url, 'http://x').searchParams) }; },
+  'POST /api/admin/grant': async (req) => { requireAdmin(req); return { body: { plan: adminGrant(await readJson(req)) } }; },
 
   // --- Verbo Pro ---
 
@@ -645,7 +762,8 @@ const routes = {
     // Accounts made with Google have no password; they still take the slow check, against the dummy.
     const ok = typeof body.password === 'string' && checkPassword(body.password, user?.pw ? user.pw : DUMMY_HASH);
     if (!user || !user.pw || !ok) throw new Bad(401, 'Wrong email or password. If you signed up with Google, choose Continue with Google');
-    return { body: { email }, headers: startSession(res, user.id) };
+    if (onAdminHost(req) && !isAdminEmail(email)) throw new Bad(403, 'This account is not an admin');
+    return { body: { email }, headers: startSession(res, user.id, onAdminHost(req)) };
   },
 
   'POST /api/logout': (req) => {
@@ -794,13 +912,16 @@ const routes = {
     if (!GOOGLE_ON) throw new Bad(400, 'Google sign-in is not set up on this server');
     limit('auth:' + clientIp(req), 30, 15 * 60 * 1000);
     const params = new URL(req.url, 'http://x').searchParams;
-    const app = params.get('app') === '1';
+    const admin = onAdminHost(req);
+    const app = !admin && params.get('app') === '1';
     const challenge = params.get('challenge') || '';
     if (app && !/^[A-Za-z0-9_-]{43}$/.test(challenge)) throw new Bad(400, 'Start the sign-in from the Verbo app');
     const state = randomToken();
-    oauthStates.set(state, { mode: app ? 'app' : 'login', challenge, expires: now() + 10 * 60 * 1000 });
+    // On the admin address Google must send the browser back there, so the session cookie is set on that address.
+    const redirect = (admin ? ADMIN_ORIGIN : PUBLIC_URL) + '/api/google/callback';
+    oauthStates.set(state, { mode: admin ? 'admin' : app ? 'app' : 'login', challenge, redirect, expires: now() + 10 * 60 * 1000 });
     const query = new URLSearchParams({
-      client_id: GOOGLE_ID, redirect_uri: PUBLIC_URL + '/api/google/callback', response_type: 'code',
+      client_id: GOOGLE_ID, redirect_uri: redirect, response_type: 'code',
       scope: 'openid email profile', prompt: 'select_account', state,
     });
     return { status: 302, body: {}, headers: { Location: GOOGLE_AUTH_URL + '?' + query } };
@@ -885,7 +1006,7 @@ async function googleLogin(pending, params) {
   if (pending.expires < now() || !params.get('code')) return fail('Google did not send the sign-in back. Try again.');
   const res = await fetch(GOOGLE_TOKEN_URL, {
     method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ code: params.get('code'), client_id: GOOGLE_ID, client_secret: GOOGLE_SECRET, redirect_uri: PUBLIC_URL + '/api/google/callback', grant_type: 'authorization_code' }),
+    body: new URLSearchParams({ code: params.get('code'), client_id: GOOGLE_ID, client_secret: GOOGLE_SECRET, redirect_uri: pending.redirect || PUBLIC_URL + '/api/google/callback', grant_type: 'authorization_code' }),
   });
   const tokens = await res.json().catch(() => ({}));
   // The ID token came straight from Google's token endpoint over TLS, so its claims can be read without checking a signature.
@@ -893,6 +1014,7 @@ async function googleLogin(pending, params) {
   try { claims = JSON.parse(Buffer.from(String(tokens.id_token).split('.')[1], 'base64url').toString('utf8')); } catch { claims = {}; }
   const issuer = ['accounts.google.com', 'https://accounts.google.com'].includes(claims.iss);
   if (!res.ok || !issuer || claims.aud !== GOOGLE_ID || !claims.sub || !claims.email || claims.email_verified === false) return fail('Google did not confirm the account.');
+  if (pending.mode === 'admin' && !isAdminEmail(String(claims.email))) return fail('This Google account is not an admin.');
   let userId;
   try { userId = googleUser({ sub: String(claims.sub), email: String(claims.email).toLowerCase(), name: String(claims.name || '').slice(0, 80) }); } catch (e) {
     if (e instanceof Bad) return fail(e.message);
@@ -906,7 +1028,7 @@ async function googleLogin(pending, params) {
     return { html: htmlPage('Back to Verbo', `<h2>Signed in</h2><p>Opening the Verbo app…</p><a href="${esc(open)}">Open Verbo</a>`, open) };
   }
   // The page moves on by itself, so the next request starts on this site and carries the new SameSite cookie.
-  return { html: htmlPage('Signed in', '<p>Signing you in…</p>', '/'), headers: startSession(null, userId) };
+  return { html: htmlPage('Signed in', '<p>Signing you in…</p>', '/'), headers: startSession(null, userId, pending.mode === 'admin') };
 }
 
 // ---------- Google: Meet, Calendar and Gmail on the owner's sign-in ----------
@@ -1193,8 +1315,10 @@ http.createServer(async (req, res) => {
     return serveStatic(pathname, res);
   }
   try {
-    const handler = routes[`${req.method} ${pathname}`];
+    const key = `${req.method} ${pathname}`;
+    const handler = routes[key];
     if (!handler) throw new Bad(404, 'Not found');
+    if (onAdminHost(req) && !ADMIN_HOST_ROUTES.has(key) && !pathname.startsWith('/api/admin/')) throw new Bad(404, 'Not found');
     const { status = 200, body, headers, html } = await handler(req, res);
     if (html) {
       res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY, ...headers });

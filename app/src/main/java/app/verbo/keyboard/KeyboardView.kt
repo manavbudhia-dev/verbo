@@ -72,8 +72,6 @@ class KeyboardView(
         fun onSwipe(path: List<Gesture.P>) {}
         /** The wheel closed turned [turn] icons from the start, so it can reopen there. */
         fun onWheelTurned(turn: Int) {}
-        /** The space bar was tapped twice quickly: open the language compass. */
-        fun onSpaceDouble() {}
     }
 
     private class Key(val type: Type, val label: String, val weight: Float, val target: Mode? = null) {
@@ -128,7 +126,6 @@ class KeyboardView(
         step = 30f, duration = CompassSpin.FAN_DURATION, oneAtATime = true, lockMs = CompassSpin.FAN_LOCK)
     private var rimLastAngle = Float.NaN
     private var edgeDir = 0
-    private var lastSpaceTap = 0L
     private var wheelX = 0f
     private var wheelY = 0f
 
@@ -611,18 +608,7 @@ class KeyboardView(
             if (path.size >= 2) listener?.onSwipe(path)
             return
         }
-        if (press.key.type == Type.BAR) {
-            handler.removeCallbacks(barHold)
-            if (!press.done) {
-                val now = System.currentTimeMillis()
-                if (now - lastSpaceTap < 300) {
-                    lastSpaceTap = 0
-                    listener?.onSpaceDouble()
-                    return
-                }
-                lastSpaceTap = now
-            }
-        }
+        if (press.key.type == Type.BAR) handler.removeCallbacks(barHold)
         if (press.key.type == Type.CHAR) handler.removeCallbacks(keyHold)
         if (press.key.type == Type.BACKSPACE) handler.removeCallbacks(repeatDelete)
         commit(press)
