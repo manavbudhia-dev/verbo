@@ -604,6 +604,15 @@ async function go(tab) {
   window.scrollTo(0, 0);
 }
 
+// Dark -> Light -> System -> Dark. The icon shows the current choice.
+const THEMES = { dark: ['moon', 'Dark'], light: ['sun', 'Light'], system: ['monitor', 'Same as this computer'] };
+function themeButton() {
+  const mode = window.themeMode ? window.themeMode() : 'dark';
+  const next = mode === 'dark' ? 'light' : mode === 'light' ? 'system' : 'dark';
+  return h('button', { class: 'themebtn', title: 'Theme: ' + THEMES[mode][1] + ' (click for ' + THEMES[next][1] + ')', 'aria-label': 'Theme: ' + THEMES[mode][1],
+    onclick: () => { window.setTheme(next); toast('Theme: ' + THEMES[next][1]); render(); } }, icon(THEMES[mode][0]));
+}
+
 function accountMenu() {
   modal('Account', (close) => h('div', null,
     h('div', { class: 'row', style: 'margin:6px 0 4px' }, h('span', { class: 'avatar' }, (state.name || state.email || '?')[0].toUpperCase()),
@@ -641,6 +650,7 @@ function render() {
       !editing && h('div', { class: 'topbar' },
         title ? h('div', { class: 'titles' }, h('h1', null, title[0]), h('p', { class: 'muted sub' }, title[1])) : h('div', { class: 'titles' }),
         search,
+        themeButton(),
         h('button', { class: 'avatar', 'aria-label': 'Account', title: state.email, onclick: accountMenu }, (state.name || state.email || '?')[0].toUpperCase())),
       // Pages with their own heading drop the duplicate one under the top bar.
       title ? stripHead(current[3]()) : current[3]())));
