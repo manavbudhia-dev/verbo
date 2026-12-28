@@ -139,12 +139,13 @@ function runDialog(skill) {
         const r = await api('POST', '/api/run', { text: input.value, steps: runSteps(skill) });
         local.set('tried', '1');
         const last = r.logs[r.logs.length - 1];
-        out.replaceChildren(
+        // h() skips false and flattens arrays; replaceChildren would print them as text.
+        out.replaceChildren(h('div', null,
           r.logs.length > 1 && h('div', { style: 'margin-top:14px' }, r.logs.map((l) => h('span', { class: 'logstep' + (l.error ? ' err' : '') }, l.error ? '✕' : '✓', ' ', l.name.toUpperCase()))),
           r.result != null
             ? [h('div', { class: 'label muted small', style: 'margin-top:14px;font-weight:700' }, 'RESULT'), h('div', { class: 'logs', style: 'margin-top:6px;font-family:inherit;font-size:.95rem' }, r.result),
               h('div', { class: 'actions', style: 'margin-top:10px' }, h('button', { class: 'btn small', onclick: () => navigator.clipboard?.writeText(r.result).then(() => toast('Copied')) }, 'Copy'))]
-            : h('p', { style: 'margin-top:14px;color:var(--danger)' }, last?.error || 'It did not finish'));
+            : h('p', { style: 'margin-top:14px;color:var(--danger)' }, last?.error || 'It did not finish')));
       } catch (e) { out.replaceChildren(h('p', { style: 'margin-top:14px;color:var(--danger)' }, e.message)); }
       btn.disabled = false;
     };
